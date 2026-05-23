@@ -325,7 +325,7 @@ const panelDisplay  = document.getElementById('panel-display')
 const speedGraphCanvas = document.getElementById('speed-graph')
 const speedGraphCtx    = speedGraphCanvas.getContext('2d')
 const connectHint   = document.getElementById('connect-hint')
-const DEFAULT_HINT  = 'Space: 停止/再開  |  P: 釘  |  C: 接続  |  F/B: 前面/背面  |  Del: 削除  |  Ctrl+Z/Y: 元に戻す/やり直す  |  スクロール: ズーム  |  Shift+ドラッグ: パン |'
+const DEFAULT_HINT  = 'Space: 停止/再開  |  P: 釘  |  C: 接続  |  F/B: 前面/背面  |  Del: 削除  |  Ctrl+Z/Y: 元に戻す/やり直す  |  スクロール: ズーム  |  右ドラッグ: パン |'
 connectHint.textContent = DEFAULT_HINT
 
 // Cached panel elements (avoid repeated getElementById in afterUpdate hot path)
@@ -421,7 +421,9 @@ render.mouse = mouse
 // ticket 04: pan state
 let isPanning  = false
 let wasPanning = false   // stays true through mouseup so spawn handler can ignore it
-let panStart   = null    // { x, y, offsetX, offsetY }
+let panStart   = null    // { x, y, offsetX, offsetY } — active pan
+let panMaybe   = null    // { x, y, offsetX, offsetY } — right-button armed; pan triggers after threshold
+const PAN_THRESH = 5     // px movement to elevate right-button hold into a pan
 
 canvas.addEventListener('contextmenu', (e) => e.preventDefault())
 
@@ -448,17 +450,29 @@ canvas.addEventListener('wheel', (e) => {
   applyCamera()
 }, { passive: false })
 
-// ticket 04: pan start — middle button or Shift + left drag
+// Pan start — middle button starts immediately; right button arms and elevates after drag threshold
+// (deferring lets a no-movement right-click still trigger selection / mode-exit).
 canvas.addEventListener('mousedown', (e) => {
-  if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+  if (e.button === 1) {
     isPanning  = true
     wasPanning = true
     panStart = { x: e.clientX, y: e.clientY, offsetX: camera.offsetX, offsetY: camera.offsetY }
     e.preventDefault()
+  } else if (e.button === 2) {
+    panMaybe = { x: e.clientX, y: e.clientY, offsetX: camera.offsetX, offsetY: camera.offsetY }
   }
 })
 
 window.addEventListener('mousemove', (e) => {
+  if (panMaybe && !isPanning) {
+    const dx = e.clientX - panMaybe.x, dy = e.clientY - panMaybe.y
+    if (Math.abs(dx) > PAN_THRESH || Math.abs(dy) > PAN_THRESH) {
+      panStart = panMaybe
+      panMaybe = null
+      isPanning  = true
+      wasPanning = true
+    }
+  }
   if (!isPanning) return
   camera.offsetX = panStart.offsetX + (e.clientX - panStart.x)
   camera.offsetY = panStart.offsetY + (e.clientY - panStart.y)
@@ -471,6 +485,7 @@ window.addEventListener('mouseup', () => {
     isPanning = false
     panStart = null
   }
+  panMaybe = null
 })
 
 // Runner 停止中でも MouseConstraint イベントが発火するよう Engine.update を1回叩く
@@ -2127,7 +2142,7 @@ function handleConnect(pos, shift) {
 
   // Right-click: cycle lock to select which overlapping body to use
   if (shift) {
-    if (hit.length === 0) return
+    if (hit.length === 0) { setConnectMode(false); return }
     const THRESH = 15 / camera.scale
     if (cycleLockPos && Math.hypot(pos.x - cycleLockPos.x, pos.y - cycleLockPos.y) < THRESH && cycleBodies.length > 1) {
       cycleIndex = (cycleIndex + 1) % cycleBodies.length
@@ -2296,6 +2311,14 @@ Events.on(mouseConstraint, 'mousedown', (e) => {
   lastMouseButton = e.mouse.button
   const pos = e.mouse.position
   mouseDownPos = { x: pos.x, y: pos.y }
+
+  // Right-click selection shortcut (outside pin/connect modes):
+  // bypass spawn/draw/resize/rotate/vel/pause-drag/rect-select; mouseup picks the target.
+  if (e.mouse.button === 2 && !pinMode && !connectMode) {
+    mouseConstraint.body = null
+    mouse.button = -1
+    return
+  }
 
   if (spawnMode) {
     mouseConstraint.body = null
@@ -2654,6 +2677,13 @@ Events.on(mouseConstraint, 'mouseup', (e) => {
 
   if (wasPanning) { wasPanning = false; spawnDrag = null; return }
 
+  // Right-click selection shortcut: bypass spawn/draw/pin/connect-click handling
+  // and jump straight to candidate-cycling selection (panel shown via select*()).
+  if (lastMouseButton === 2 && !pinMode && !connectMode) {
+    selectAtPoint(e.mouse.position)
+    return
+  }
+
   if (spawnMode) {
     const sd = spawnDrag
     spawnDrag = null
@@ -2728,7 +2758,11 @@ Events.on(mouseConstraint, 'mouseup', (e) => {
     return
   }
 
-  // クリック地点の全候補をリストアップ: ピン → ボディ → 接続（サイクル選択のため）
+  selectAtPoint(e.mouse.position)
+})
+
+// クリック地点の全候補をリストアップ: ピン → ボディ → 接続（サイクル選択のため）
+function selectAtPoint(pos) {
   const clickCandidates = []
   const pinHitRadius = 10 / camera.scale
   const movable = Composite.allBodies(engine.world).filter(b => !b.isStatic)
@@ -2741,26 +2775,32 @@ Events.on(mouseConstraint, 'mouseup', (e) => {
   const pinHits = []
   pins.forEach(c => {
     const { pA, pB } = constraintWorldPoints(c)
-    const dA = Math.hypot(e.mouse.position.x - pA.x, e.mouse.position.y - pA.y)
-    const dB = c.bodyB ? Math.hypot(e.mouse.position.x - pB.x, e.mouse.position.y - pB.y) : Infinity
+    const dA = Math.hypot(pos.x - pA.x, pos.y - pA.y)
+    const dB = c.bodyB ? Math.hypot(pos.x - pB.x, pos.y - pB.y) : Infinity
     if (dA < pinHitRadius || dB < pinHitRadius) pinHits.push(c)
   })
   pinHits.sort((a, b) => constraintZ(b) - constraintZ(a))
   pinHits.forEach(c => clickCandidates.push(c))
 
-  const bodyHits = Query.point(movable, e.mouse.position)
+  const bodyHits = Query.point(movable, pos)
   bodyHits.sort((a, b) => (bodyZOrder.get(b.id) ?? 0) - (bodyZOrder.get(a.id) ?? 0))
   bodyHits.forEach(b => clickCandidates.push(b))
 
   const connHits = []
   ;[...springs, ...joints].forEach(c => {
     const { pA, pB } = constraintWorldPoints(c)
-    if (pointToSegmentDist(e.mouse.position.x, e.mouse.position.y, pA.x, pA.y, pB.x, pB.y) < 12) connHits.push(c)
+    if (pointToSegmentDist(pos.x, pos.y, pA.x, pA.y, pB.x, pB.y) < 12) connHits.push(c)
   })
   connHits.sort((a, b) => constraintZ(b) - constraintZ(a))
   connHits.forEach(c => clickCandidates.push(c))
 
-  if (clickCandidates.length === 0) { clearAllSelection(); return }
+  if (clickCandidates.length === 0) {
+    // 背景クリック: スポーン/描画モードを解除してノーマルモードに戻す
+    if (spawnMode) setSpawnMode(null)
+    if (drawMode)  setDrawMode(null)
+    clearAllSelection()
+    return
+  }
 
   // 現在の選択が候補に含まれていれば次へ、なければ先頭
   const current = selectedConstraint ?? selectedBody
@@ -2768,7 +2808,7 @@ Events.on(mouseConstraint, 'mouseup', (e) => {
   const next = clickCandidates[(curIdx >= 0 ? curIdx + 1 : 0) % clickCandidates.length]
   if (next.type === 'body') selectBody(next)
   else selectConstraint(next)
-})
+}
 
 // ============================================================
 // Keyboard shortcuts
